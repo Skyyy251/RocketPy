@@ -1115,6 +1115,14 @@ class Flight:
         self.out_of_rail_time = self.t
         self.out_of_rail_time_index = len(self.solution) - 1
         self.out_of_rail_state = self.y_sol
+        # Sample sensors/controllers/parachutes for the remainder of the step
+        # that was just taken (self.solution[-2][0] to self.t, now the exact
+        # rail-exit time) before moving on. Without this, the entire step
+        # during which rail-exit was detected would be silently skipped,
+        # since __check_simulation_events runs before __process_overshootable_nodes
+        # in the main loop and this handler returns True to break out early.
+        if self.__process_overshootable_nodes(phase, phase_index, node_index):
+            return True
         # Create new flight phase
         self.flight_phases.add_phase(
             self.t,
@@ -1158,6 +1166,14 @@ class Flight:
         self.apogee = self.apogee_state[2]
 
         if self.terminate_on_apogee:
+            # Sample sensors/controllers/parachutes up to apogee (self.t is
+            # still the raw step endpoint here, so bound explicitly at
+            # t_root) before finishing the simulation; see the matching
+            # comment in __handle_out_of_rail_event for why this is needed.
+            if self.__process_overshootable_nodes(
+                phase, phase_index, node_index, t_end=t_root
+            ):
+                return True
             self.t = self.t_final = t_root
             # Roll back solution
             self.solution[-1] = [self.t, *self.apogee_state]
@@ -1170,6 +1186,21 @@ class Flight:
             phase.solver.status = "finished"
             return True
         elif len(self.solution) > 2:
+            # Sample sensors/controllers/parachutes up to apogee *before*
+            # inserting the apogee state below. That insert happens at
+            # index -2, which shifts what self.solution[-2] refers to; if we
+            # inserted first, the subsequent (default-bounds) overshoot
+            # processing later in the main loop would start sampling from
+            # t_root instead of the true previous step time, silently
+            # skipping the [previous_step_time, t_root) interval.
+            if self.__process_overshootable_nodes(
+                phase,
+                phase_index,
+                node_index,
+                t_init=self.solution[-2][0],
+                t_end=t_root,
+            ):
+                return True
             # adding the apogee state to solution increases accuracy
             # we can only do this if the apogee is not the first state
             self.solution.insert(-1, [t_root, *self.apogee_state])
@@ -1224,6 +1255,11 @@ class Flight:
         self.y_impact = self.impact_state[1]
         self.z_impact = self.impact_state[2]
         self.impact_velocity = self.impact_state[5]
+        # Sample sensors/controllers/parachutes up to the exact impact time
+        # before finishing the simulation; see the matching comment in
+        # __handle_out_of_rail_event for why this is necessary.
+        if self.__process_overshootable_nodes(phase, phase_index, node_index):
+            return True
         # Set last flight phase
         self.flight_phases.flush_after(phase_index)
         self.flight_phases.add_phase(self.t)
@@ -1233,7 +1269,9 @@ class Flight:
         phase.solver.status = "finished"
         return True
 
-    def __process_overshootable_nodes(self, phase, phase_index, node_index):
+    def __process_overshootable_nodes(
+        self, phase, phase_index, node_index, t_init=None, t_end=None
+    ):
         """Process overshootable time nodes for parachutes, controllers, and sensors.
 
         Parameters
@@ -1244,26 +1282,34 @@ class Flight:
             The index of the current phase.
         node_index : int
             The index of the current node.
+        t_init : float, optional
+            Start of the time window to sample. Defaults to
+            ``self.solution[-2][0]`` (the time of the previously accepted
+            solver step). Event handlers that need to sample a sub-interval
+            of the just-taken step (e.g. only up to the exact event time,
+            or before mutating ``self.solution`` in a way that would shift
+            what ``self.solution[-2]`` refers to) pass this explicitly.
+        t_end : float, optional
+            End of the time window to sample. Defaults to ``self.t``.
 
         Returns
         -------
         bool
             True if a parachute was triggered and the simulation should break.
         """
+        if t_init is None:
+            t_init = self.solution[-2][0]
+        if t_end is None:
+            t_end = self.t
+
         overshootable_nodes = self.TimeNodes()
 
-        overshootable_nodes.add_parachutes(
-            self.parachutes, self.solution[-2][0], self.t
-        )
-        overshootable_nodes.add_controllers(
-            self._controllers, self.solution[-2][0], self.t
-        )
-        overshootable_nodes.add_sensors(
-            self.rocket.sensors, self.solution[-2][0], self.t
-        )
+        overshootable_nodes.add_parachutes(self.parachutes, t_init, t_end)
+        overshootable_nodes.add_controllers(self._controllers, t_init, t_end)
+        overshootable_nodes.add_sensors(self.rocket.sensors, t_init, t_end)
 
         # Add last time node (always skipped)
-        overshootable_nodes.add_node(self.t, [], [], [])
+        overshootable_nodes.add_node(t_end, [], [], [])
 
         if len(overshootable_nodes) < 1:
             return False  # Early exit
